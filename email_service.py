@@ -1,8 +1,9 @@
 """
 email_service.py
-Sends present/absent HTML emails to students via SMTP (async).
+Sends present/absent HTML emails to students via SMTP (synchronous, one connection per mail).
 """
 
+import html as _html
 import smtplib
 import logging
 from email.mime.multipart import MIMEMultipart
@@ -39,6 +40,11 @@ _GOOD = '<div style="margin-top:20px;padding:14px 16px;background:#EAF3DE;border
 def _build_html(student_name, status, session_date, subject, class_name,
                 confidence_pct, attendance_percent):
     is_present = status == "present"
+    # Escape every free-text value: names/subjects are user input (HTML injection).
+    student_name = _html.escape(str(student_name))
+    session_date = _html.escape(str(session_date))
+    subject = _html.escape(str(subject)) if subject else subject
+    class_name = _html.escape(str(class_name))
     rows = "".join([
         _ROW.format(k="Date", v=session_date),
         _ROW.format(k="Subject", v=subject or "—"),
@@ -58,7 +64,7 @@ def _build_html(student_name, status, session_date, subject, class_name,
 
     return _BASE.format(
         header_bg="#0F6E56" if is_present else "#A32D2D",
-        school=SCHOOL_NAME,
+        school=_html.escape(SCHOOL_NAME),
         headline="✓ Attendance Marked — Present" if is_present else "✗ Marked Absent",
         student_name=student_name,
         body_intro="your attendance has been recorded for today's session." if is_present
@@ -93,6 +99,44 @@ def send_email(to_email: str, subject: str, html: str) -> bool:
         return False
 
 
+def send_attendance_emails_detailed(records: list[dict], session_info: dict) -> list[bool]:
+    """Send present/absent e-mails; return one True/False per input record (same order).
+
+    A failure for one student never stops the others (recovery behaviour).
+    """
+    results = []
+    for rec in records:
+        try:
+            if not rec.get("email"):
+                results.append(False)
+                continue
+
+            is_present = rec["status"] == "present"
+            conf = rec.get("confidence")
+            conf_pct = round(conf * 100) if conf else None
+            att_pct = rec.get("attendance_percent")
+
+            html = _build_html(
+                student_name=rec.get("name", "Student"),
+                status=rec["status"],
+                session_date=session_info.get("session_date", ""),
+                subject=session_info.get("subject", "Class"),
+                class_name=session_info.get("class_name", ""),
+                confidence_pct=conf_pct,
+                attendance_percent=att_pct,
+            )
+            subject_line = (
+                f"✓ Present — {session_info.get('subject','Class')} · {session_info.get('session_date','')}"
+                if is_present else
+                f"⚠ Absent — {session_info.get('subject','Class')} · {session_info.get('session_date','')}"
+            )
+            results.append(bool(send_email(rec["email"], subject_line, html)))
+        except Exception as e:   # never let one bad record abort the batch
+            logger.error(f"Could not prepare/send e-mail for {rec.get('email')}: {e}")
+            results.append(False)
+    return results
+
+
 def send_attendance_emails(
     records: list[dict],
     session_info: dict,
@@ -101,34 +145,6 @@ def send_attendance_emails(
     Send present/absent emails to all students in a session.
     Returns (sent_count, failed_count).
     """
-    sent = failed = 0
-    for rec in records:
-        if not rec.get("email"):
-            failed += 1
-            continue
-
-        is_present = rec["status"] == "present"
-        conf_pct   = round(rec["confidence"] * 100) if rec.get("confidence") else None
-        att_pct    = rec.get("attendance_percent")
-
-        html = _build_html(
-            student_name=rec.get("name", "Student"),
-            status=rec["status"],
-            session_date=session_info.get("session_date", ""),
-            subject=session_info.get("subject", "Class"),
-            class_name=session_info.get("class_name", ""),
-            confidence_pct=conf_pct,
-            attendance_percent=att_pct,
-        )
-        subject_line = (
-            f"✓ Present — {session_info.get('subject','Class')} · {session_info.get('session_date','')}"
-            if is_present else
-            f"⚠ Absent — {session_info.get('subject','Class')} · {session_info.get('session_date','')}"
-        )
-        ok = send_email(rec["email"], subject_line, html)
-        if ok:
-            sent += 1
-        else:
-            failed += 1
-
-    return sent, failed
+    results = send_attendance_emails_detailed(records, session_info)
+    sent = sum(1 for ok in results if ok)
+    return sent, len(results) - sent
